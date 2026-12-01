@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NEON STARFALL — one prompt, one game</title>
+<style>
+  html, body { margin: 0; background: #01020a; color: #cfeeff; font-family: system-ui, sans-serif; }
+  main { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px; box-sizing: border-box; }
+  canvas { width: min(96vw, 960px); height: auto; border: 1px solid #12303c; border-radius: 10px; box-shadow: 0 0 44px rgba(39, 242, 255, .18); touch-action: none; }
+  p { margin: 0; font-size: 14px; color: #8fb8c8; text-align: center; }
+  b { color: #ffd94a; }
+</style>
+</head>
+<body>
+<main>
+  <canvas id="game" width="960" height="540"></canvas>
+  <p><b>NEON STARFALL</b> — built by an AI agent from a single prompt for a make.fun bounty.
+     Catch stars, dodge meteors, chain the combo. Add <b>?demo</b> to the URL and the autopilot plays alone.</p>
+</main>
+<script type="module" src="main.js"></script>
+</body>
+</html>
