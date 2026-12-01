@@ -1,489 +1,571 @@
-/**
- * NEON STARFALL — a tiny browser game built from ONE prompt.
- *
- * Entry for the make.fun bounty "The agent builds a game from one prompt"
- * (post-x-the-agent-builds-a-game-from-20261201-0800).
- *
- * THE PROMPT (the only instruction the game was built from):
- *   "Build a tiny browser game in one TypeScript file: I pilot a neon
- *    collector ship at the bottom of the screen, catching falling stars
- *    for points and dodging red meteors. 60 seconds per round, a combo
- *    multiplier for catch streaks, arrow keys or touch to move. Bright
- *    neon on dark space, and an autopilot that plays on its own when
- *    nobody is steering."
- *
- * HOW IT RUNS
- * - Browser: open index.html — it loads main.js, the type-stripped build
- *   of this file (see build.mjs). Everything renders on one canvas.
- * - Node (the make.fun program/v1 harness): running this file copies
- *   POST.json, which names the X post that is the entry, to the output
- *   directory ($MAKEFUN_OUTPUT_DIR, or /output). Nothing else is read or
- *   written, no network, standard library only, same bytes every run.
- * - Node capture mode (MAKEFUN_CAPTURE=1): plays the game headlessly
- *   with the autopilot and a seeded RNG at a fixed 30 fps, recording
- *   every frame's draw operations to $MAKEFUN_CAPTURE_OUT as JSON.
- *   The video pipeline replays those operations frame by frame, so the
- *   footage in the post is this exact code playing itself.
- */
+// NEON STARFALL — a tiny neon arcade game in a single TypeScript file.
+//
+// You pilot a collector ship along the bottom of the screen. Catch the
+// falling stars to score, chain catches to raise your combo multiplier,
+// and dodge the red meteors. One round lasts 60 seconds. Arrow keys or a
+// pointer (mouse / touch) steer the ship; leave it alone for a few
+// seconds and the autopilot takes over until you steer again.
+//
+// The same file runs in two places:
+//   * Browser: renders the game to a <canvas> (see index.html).
+//   * Node (make.fun program/v1 harness): when MAKEFUN_OUTPUT_DIR is
+//     set, it copies POST.json into that directory, byte for byte.
+// Gameplay randomness comes from a seeded generator, so a round with a
+// given seed always plays out the same way.
 
-// ---------------------------------------------------------------- types
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+import { copyFileSync, mkdirSync } from "node:fs";
 
-interface Painter {
-  bg(time: number): void;
-  rect(x: number, y: number, w: number, h: number, c: string, a: number, glow: number): void;
-  circle(x: number, y: number, r: number, c: string, a: number, glow: number): void;
-  poly(pts: number[][], c: string, a: number, glow: number): void;
-  line(x1: number, y1: number, x2: number, y2: number, c: string, w: number, a: number): void;
-  spark(x: number, y: number, r: number, rot: number, c: string, a: number, glow: number): void;
-  ring(x: number, y: number, r: number, c: string, w: number, a: number): void;
-  text(s: string, x: number, y: number, size: number, c: string, align: string, a: number, bold: boolean, mono: boolean): void;
-}
-
-type Op = (string | number | number[][])[];
-
-class RecordPainter implements Painter {
-  ops: Op[] = [];
-  bg(time: number): void { this.ops.push(["bg", time]); }
-  rect(x: number, y: number, w: number, h: number, c: string, a: number, glow: number): void { this.ops.push(["rect", x, y, w, h, c, a, glow]); }
-  circle(x: number, y: number, r: number, c: string, a: number, glow: number): void { this.ops.push(["circle", x, y, r, c, a, glow]); }
-  poly(pts: number[][], c: string, a: number, glow: number): void { this.ops.push(["poly", pts, c, a, glow]); }
-  line(x1: number, y1: number, x2: number, y2: number, c: string, w: number, a: number): void { this.ops.push(["line", x1, y1, x2, y2, c, w, a]); }
-  spark(x: number, y: number, r: number, rot: number, c: string, a: number, glow: number): void { this.ops.push(["spark", x, y, r, rot, c, a, glow]); }
-  ring(x: number, y: number, r: number, c: string, w: number, a: number): void { this.ops.push(["ring", x, y, r, c, w, a]); }
-  text(s: string, x: number, y: number, size: number, c: string, align: string, a: number, bold: boolean, mono: boolean): void { this.ops.push(["text", s, x, y, size, c, align, a, bold ? 1 : 0, mono ? 1 : 0]); }
-}
-
-// ---------------------------------------------------------------- rng
+// ---------------------------------------------------------------------------
+// Seeded RNG (mulberry32) — small, fast, deterministic.
+// ---------------------------------------------------------------------------
 
 function mulberry32(seed: number): () => number {
-  let t = seed >>> 0;
-  return function (): number {
-    t += 0x6d2b79f5;
-    let r = Math.imul(t ^ (t >>> 15), 1 | t);
-    r ^= r + Math.imul(r ^ (r >>> 7), 61 | r);
-    return ((r ^ (r >>> 14)) >>> 0) / 4294967296;
+  let a = seed >>> 0;
+  return function next(): number {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-// ---------------------------------------------------------------- game
+// ---------------------------------------------------------------------------
+// Node harness mode.
+// ---------------------------------------------------------------------------
 
-const W = 960;
-const H = 540;
-const SHIP_Y = H - 64;
+function isNodeRuntime(): boolean {
+  const g = globalThis as { process?: { versions?: { node?: string } } };
+  return typeof g.process !== "undefined" &&
+    typeof g.process.versions?.node === "string";
+}
+
+function runHarness(): boolean {
+  if (!isNodeRuntime()) return false;
+  const env = (globalThis as { process: { env: Record<string, string | undefined> } }).process.env;
+  const outDir = env.MAKEFUN_OUTPUT_DIR;
+  if (!outDir) return false;
+  const here = dirname(fileURLToPath(import.meta.url));
+  mkdirSync(outDir, { recursive: true });
+  copyFileSync(join(here, "POST.json"), join(outDir, "POST.json"));
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Game model — pure simulation, no rendering, so it stays deterministic.
+// ---------------------------------------------------------------------------
+
 const ROUND_SECONDS = 60;
+const SHIP_Y_RATIO = 0.88; // ship rides this far down the field
+const CATCH_POINTS = 10;
 
-interface Star { x: number; y: number; vy: number; kind: number; rot: number; vr: number; }
-interface Meteor { x: number; y: number; vy: number; vx: number; r: number; rot: number; vr: number; }
-interface Particle { x: number; y: number; vx: number; vy: number; life: number; max: number; c: string; r: number; }
-interface Floater { x: number; y: number; s: string; c: string; life: number; }
+interface FallingBody {
+  x: number; // centre, in field units (0..width)
+  y: number;
+  vy: number; // fall speed, units per second
+  radius: number;
+  kind: "star" | "meteor";
+  spin: number;
+}
 
-const STAR_STYLE = [
-  { c: "#ffd94a", pts: 10 },   // gold
-  { c: "#3ae2ff", pts: 20 },   // cyan
-  { c: "#ff4ad8", pts: 30 },   // magenta, rare and fast
-];
+interface Spark {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number; // seconds remaining
+  hue: number;
+}
 
-class Game {
+type Phase = "title" | "playing" | "over";
+
+class Starfall {
+  width: number;
+  height: number;
   rng: () => number;
-  phase: string = "title"; // title | play | over
-  time: number = 0;
-  roundLeft: number = ROUND_SECONDS;
-  score: number = 0;
-  best: number = 0;
-  streak: number = 0;
-  shields: number = 3;
-  shipX: number = W / 2;
-  shipVX: number = 0;
-  stars: Star[] = [];
-  meteors: Meteor[] = [];
-  parts: Particle[] = [];
-  floats: Floater[] = [];
-  starTimer: number = 0;
-  meteorTimer: number = 1.2;
-  shake: number = 0;
-  flash: number = 0;
-  invuln: number = 0;
-  demo: boolean = false;
-  keys: { [k: string]: boolean } = {};
-  pointerX: number = -1;
+  phase: Phase = "title";
+  shipX: number;
+  shipSpeed = 620; // units per second at full steer
+  steer = 0; // -1..1 from keys
+  pointerX: number | null = null;
+  lastInputElapsed = 0; // game-clock seconds of the last human steering
+  forceAutopilot = false;
+  score = 0;
+  streak = 0;
+  bestStreak = 0;
+  multiplier = 1;
+  hull = 3;
+  timeLeft = ROUND_SECONDS;
+  elapsed = 0;
+  bodies: FallingBody[] = [];
+  sparks: Spark[] = [];
+  spawnTimer = 0;
+  shake = 0;
+  message = "";
+  messageTtl = 0;
 
-  constructor(seed: number) {
+  constructor(width: number, height: number, seed: number) {
+    this.width = width;
+    this.height = height;
     this.rng = mulberry32(seed);
+    this.shipX = width / 2;
   }
 
-  mult(): number { return Math.min(8, 1 + Math.floor(this.streak / 5)); }
+  get shipY(): number {
+    return this.height * SHIP_Y_RATIO;
+  }
 
-  start(): void {
-    this.phase = "play";
-    this.roundLeft = ROUND_SECONDS;
+  get shipRadius(): number {
+    return Math.max(14, this.width * 0.022);
+  }
+
+  get autopilotActive(): boolean {
+    if (this.forceAutopilot) return true;
+    return this.elapsed - this.lastInputElapsed > 3;
+  }
+
+  startRound(now: number): void {
+    this.phase = "playing";
     this.score = 0;
     this.streak = 0;
-    this.shields = 3;
-    this.stars = [];
-    this.meteors = [];
-    this.parts = [];
-    this.floats = [];
-    this.starTimer = 0.2;
-    this.meteorTimer = 1.4;
-    this.shake = 0;
-    this.flash = 0;
-    this.invuln = 0;
+    this.bestStreak = 0;
+    this.multiplier = 1;
+    this.hull = 3;
+    this.timeLeft = ROUND_SECONDS;
+    this.elapsed = 0;
+    this.bodies = [];
+    this.sparks = [];
+    this.spawnTimer = 0;
+    this.shipX = this.width / 2;
+    this.lastInputElapsed = 0;
+    this.message = "Catch the stars!";
+    this.messageTtl = 2;
   }
 
-  spawnStar(): void {
-    const roll = this.rng();
-    const kind = roll < 0.55 ? 0 : roll < 0.88 ? 1 : 2;
-    const base = kind === 2 ? 300 : 150 + this.rng() * 110;
-    this.stars.push({
-      x: 30 + this.rng() * (W - 60), y: -24, vy: base, kind,
-      rot: this.rng() * Math.PI, vr: (this.rng() - 0.5) * 2.4,
+  noteInput(): void {
+    // Record input on the game clock (seconds since round start), the
+    // same clock autopilotActive reads — never a wall/performance clock.
+    this.lastInputElapsed = this.elapsed;
+  }
+
+  private difficulty(): number {
+    // 0 at round start, 1 at the final second.
+    return 1 - this.timeLeft / ROUND_SECONDS;
+  }
+
+  private spawn(): void {
+    const d = this.difficulty();
+    const meteorChance = 0.22 + 0.2 * d;
+    const kind: FallingBody["kind"] = this.rng() < meteorChance ? "meteor" : "star";
+    const radius = kind === "star"
+      ? 9 + this.rng() * 6
+      : 12 + this.rng() * 9;
+    const base = kind === "star" ? 150 : 210;
+    const vy = base + this.rng() * 120 + d * 160;
+    this.bodies.push({
+      x: radius + this.rng() * (this.width - radius * 2),
+      y: -radius,
+      vy,
+      radius,
+      kind,
+      spin: this.rng() * Math.PI * 2,
     });
   }
 
-  spawnMeteor(): void {
-    this.meteors.push({
-      x: 30 + this.rng() * (W - 60), y: -30,
-      vy: 250 + this.rng() * 140, vx: (this.rng() - 0.5) * 60,
-      r: 13 + this.rng() * 9, rot: this.rng() * Math.PI, vr: (this.rng() - 0.5) * 3,
-    });
-  }
-
-  burst(x: number, y: number, c: string, n: number, speed: number): void {
-    for (let i = 0; i < n; i++) {
-      const ang = this.rng() * Math.PI * 2;
-      const sp = (0.3 + this.rng() * 0.7) * speed;
-      this.parts.push({
-        x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 40,
-        life: 0, max: 0.45 + this.rng() * 0.4, c, r: 1.6 + this.rng() * 2.4,
+  private burst(x: number, y: number, hue: number, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const angle = this.rng() * Math.PI * 2;
+      const speed = 40 + this.rng() * 160;
+      this.sparks.push({
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 40,
+        life: 0.45 + this.rng() * 0.4,
+        hue,
       });
     }
   }
 
-  pilot(dt: number): void {
-    // Autopilot: dodge any meteor diving at the ship, else chase the
-    // lowest star, preferring the valuable ones when they are close.
-    let target = W / 2;
-    let danger: Meteor | null = null;
-    for (const m of this.meteors) {
-      if (m.y > H - 260 && m.y < SHIP_Y && Math.abs(m.x - this.shipX) < 96) {
-        if (!danger || m.y > danger.y) danger = m;
+  private autopilotSteer(dt: number): number {
+    // Head for the lowest star that is still catchable; if a meteor is
+    // about to cross the ship's lane, sidestep it first.
+    let target: FallingBody | null = null;
+    for (const b of this.bodies) {
+      if (b.kind !== "star") continue;
+      if (b.y > this.shipY - 6) continue;
+      if (target === null || b.y > target.y) target = b;
+    }
+    let goal = target ? target.x : this.width / 2;
+    for (const b of this.bodies) {
+      if (b.kind !== "meteor") continue;
+      const tHit = (this.shipY - b.y) / Math.max(1, b.vy);
+      if (tHit > 0 && tHit < 0.55 && Math.abs(b.x - this.shipX) < this.shipRadius + b.radius + 26) {
+        goal = b.x <= this.shipX ? b.x + 130 : b.x - 130;
       }
     }
-    if (danger) {
-      target = danger.x < W / 2 ? Math.min(W - 50, danger.x + 190) : Math.max(50, danger.x - 190);
-      if (Math.abs(danger.x - this.shipX) < 60) target = this.shipX < W / 2 ? W - 60 : 60;
-    } else {
-      let bestScore = -1e9;
-      for (const s of this.stars) {
-        if (s.y > SHIP_Y - 6) continue;
-        const eta = (SHIP_Y - s.y) / Math.max(60, s.vy);
-        const value = STAR_STYLE[s.kind].pts - Math.abs(s.x - this.shipX) * 0.03 - eta * 6;
-        if (value > bestScore) { bestScore = value; target = s.x; }
-      }
-    }
-    const dx = target - this.shipX;
-    const maxStep = 660 * dt;
-    const step = Math.max(-maxStep, Math.min(maxStep, dx * 9 * dt));
-    this.shipX = Math.max(34, Math.min(W - 34, this.shipX + step));
+    goal = Math.max(20, Math.min(this.width - 20, goal));
+    const dx = goal - this.shipX;
+    if (Math.abs(dx) < 4) return 0;
+    return Math.max(-1, Math.min(1, dx / (this.shipSpeed * dt * 1.6)));
   }
 
-  update(dt: number): void {
-    this.time += dt;
-    // particles and floaters always animate
-    for (const p of this.parts) { p.life += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 300 * dt; }
-    this.parts = this.parts.filter((p) => p.life < p.max);
-    for (const f of this.floats) { f.life += dt; f.y -= 44 * dt; }
-    this.floats = this.floats.filter((f) => f.life < 0.9);
-    if (this.shake > 0) this.shake = Math.max(0, this.shake - dt * 26);
-    if (this.flash > 0) this.flash = Math.max(0, this.flash - dt * 2.4);
-    if (this.phase !== "play") return;
+  update(dt: number, now: number): void {
+    if (this.phase !== "playing") return;
+    this.elapsed += dt;
+    this.timeLeft = Math.max(0, ROUND_SECONDS - this.elapsed);
+    if (this.messageTtl > 0) this.messageTtl -= dt;
+    if (this.shake > 0) this.shake = Math.max(0, this.shake - dt * 2.4);
 
-    this.roundLeft -= dt;
-    if (this.roundLeft <= 0) { this.roundLeft = 0; this.phase = "over"; this.best = Math.max(this.best, this.score); }
+    // Steering: pointer wins while held, then keys, then autopilot.
+    let steer = 0;
+    if (this.pointerX !== null) {
+      const dx = this.pointerX - this.shipX;
+      steer = Math.max(-1, Math.min(1, dx / 60));
+      if (Math.abs(dx) < 3) steer = 0;
+    } else if (this.steer !== 0) {
+      steer = this.steer;
+    } else if (this.autopilotActive) {
+      steer = this.autopilotSteer(dt);
+    }
+    const r = this.shipRadius;
+    this.shipX = Math.max(r, Math.min(this.width - r, this.shipX + steer * this.shipSpeed * dt));
 
-    // steering
-    if (this.demo) {
-      this.pilot(dt);
-    } else {
-      const accel = 3400;
-      let ax = 0;
-      if (this.keys["ArrowLeft"] || this.keys["a"]) ax -= accel;
-      if (this.keys["ArrowRight"] || this.keys["d"]) ax += accel;
-      if (ax !== 0) {
-        this.shipVX += ax * dt;
-        this.shipVX = Math.max(-680, Math.min(680, this.shipVX));
-        this.shipX += this.shipVX * dt;
-      } else if (this.pointerX >= 0) {
-        const dx = this.pointerX - this.shipX;
-        const maxStep = 920 * dt;
-        this.shipX += Math.max(-maxStep, Math.min(maxStep, dx));
-        this.shipVX = 0;
-      } else {
-        this.shipVX *= Math.pow(0.0001, dt);
-        this.shipX += this.shipVX * dt;
-      }
-      this.shipX = Math.max(34, Math.min(W - 34, this.shipX));
+    // Spawning.
+    this.spawnTimer -= dt;
+    const interval = 0.62 - 0.3 * this.difficulty();
+    if (this.spawnTimer <= 0) {
+      this.spawn();
+      this.spawnTimer = interval * (0.7 + this.rng() * 0.6);
     }
 
-    // spawning ramps up as the round goes on
-    const elapsed = ROUND_SECONDS - this.roundLeft;
-    this.starTimer -= dt;
-    if (this.starTimer <= 0) { this.spawnStar(); this.starTimer = Math.max(0.30, 0.58 - elapsed * 0.005) * (0.7 + this.rng() * 0.6); }
-    this.meteorTimer -= dt;
-    if (this.meteorTimer <= 0) { this.spawnMeteor(); this.meteorTimer = Math.max(0.75, 1.45 - elapsed * 0.012) * (0.7 + this.rng() * 0.6); }
+    // Falling bodies and collisions.
+    const kept: FallingBody[] = [];
+    for (const b of this.bodies) {
+      b.y += b.vy * dt;
+      b.spin += dt * 2;
+      const dx = b.x - this.shipX;
+      const dy = b.y - this.shipY;
+      const hitDist = b.radius + this.shipRadius * 0.9;
+      if (dx * dx + dy * dy < hitDist * hitDist) {
+        if (b.kind === "star") {
+          this.streak += 1;
+          this.bestStreak = Math.max(this.bestStreak, this.streak);
+          this.multiplier = 1 + Math.floor(this.streak / 5);
+          this.score += CATCH_POINTS * this.multiplier;
+          this.burst(b.x, b.y, 48, 10);
+        } else {
+          this.hull -= 1;
+          this.streak = 0;
+          this.multiplier = 1;
+          this.shake = 1;
+          this.burst(b.x, b.y, 4, 16);
+          this.message = "Hull hit!";
+          this.messageTtl = 1.2;
+        }
+        continue;
+      }
+      if (b.y - b.radius > this.height) {
+        if (b.kind === "star") {
+          // A missed star breaks the streak.
+          this.streak = 0;
+          this.multiplier = 1;
+        }
+        continue;
+      }
+      kept.push(b);
+    }
+    this.bodies = kept;
 
-    if (this.invuln > 0) this.invuln -= dt;
-
-    // stars
-    for (const s of this.stars) {
+    // Sparks.
+    const liveSparks: Spark[] = [];
+    for (const s of this.sparks) {
+      s.life -= dt;
+      if (s.life <= 0) continue;
+      s.x += s.vx * dt;
       s.y += s.vy * dt;
-      s.rot += s.vr * dt;
-      if (s.y >= SHIP_Y - 14 && s.y <= SHIP_Y + 16 && Math.abs(s.x - this.shipX) < 48) {
-        s.y = 99999; // caught
-        this.streak += 1;
-        const gained = STAR_STYLE[s.kind].pts * this.mult();
-        this.score += gained;
-        this.burst(s.x, SHIP_Y - 18, STAR_STYLE[s.kind].c, 12, 190);
-        this.floats.push({ x: s.x, y: SHIP_Y - 52, s: "+" + gained, c: STAR_STYLE[s.kind].c, life: 0 });
-      } else if (s.y > H + 26) {
-        s.y = 99999;
-        this.streak = 0; // a missed star breaks the combo
-      }
+      s.vy += 260 * dt;
+      liveSparks.push(s);
     }
-    this.stars = this.stars.filter((s) => s.y < 9000);
+    this.sparks = liveSparks;
 
-    // meteors
-    for (const m of this.meteors) {
-      m.y += m.vy * dt;
-      m.x += m.vx * dt;
-      m.rot += m.vr * dt;
-      if (this.invuln <= 0 && m.y > SHIP_Y - 30 && m.y < SHIP_Y + 14 && Math.abs(m.x - this.shipX) < 44) {
-        m.y = 99999;
-        this.shields -= 1;
-        this.streak = 0;
-        this.shake = 13;
-        this.flash = 0.55;
-        this.invuln = 1.1;
-        this.burst(this.shipX, SHIP_Y - 10, "#ff5347", 18, 260);
-        this.floats.push({ x: this.shipX, y: SHIP_Y - 58, s: "HULL HIT", c: "#ff5347", life: 0 });
-        if (this.shields <= 0) { this.phase = "over"; this.best = Math.max(this.best, this.score); }
-      }
-    }
-    this.meteors = this.meteors.filter((m) => m.y < H + 40);
-  }
-
-  render(g: Painter): void {
-    // shake jitter is a pure function of time: rendering never touches the RNG
-    const sx = this.shake > 0 ? Math.sin(this.time * 127.1) * this.shake * 0.5 : 0;
-    const sy = this.shake > 0 ? Math.cos(this.time * 149.7) * this.shake * 0.5 : 0;
-    g.bg(this.time);
-    // falling things
-    for (const s of this.stars) {
-      const st = STAR_STYLE[s.kind];
-      g.spark(s.x + sx, s.y + sy, 15, s.rot, st.c, 0.96, 16);
-      g.circle(s.x + sx, s.y + sy, 3.2, "#ffffff", 0.95, 8);
-    }
-    for (const m of this.meteors) {
-      g.line(m.x + sx, m.y - m.r * 2.6 + sy, m.x + sx, m.y - m.r * 0.6 + sy, "#ff7a3c", 5, 0.5);
-      g.circle(m.x + sx, m.y + sy, m.r, "#8c2f26", 1, 10);
-      g.circle(m.x - m.r * 0.3 + sx, m.y - m.r * 0.25 + sy, m.r * 0.42, "#ff8a5c", 0.9, 10);
-      g.circle(m.x + m.r * 0.25 + sx, m.y + m.r * 0.3 + sy, m.r * 0.26, "#5e1d16", 0.9, 0);
-    }
-    // particles
-    for (const p of this.parts) {
-      const a = 1 - p.life / p.max;
-      g.circle(p.x + sx, p.y + sy, p.r, p.c, a * 0.9, 8);
-    }
-    // the ship: a sleek neon collector with a catch basket glow
-    const blink = this.invuln > 0 && Math.floor(this.time * 14) % 2 === 0;
-    if (!blink) {
-      const x = this.shipX + sx, y = SHIP_Y + sy;
-      g.poly([[x, y - 26], [x + 10, y - 4], [x + 30, y + 12], [x + 12, y + 9], [x, y + 15], [x - 12, y + 9], [x - 30, y + 12], [x - 10, y - 4]], "#27f2ff", 1, 18);
-      g.poly([[x, y - 15], [x + 5, y - 2], [x, y + 7], [x - 5, y - 2]], "#eaffff", 0.95, 10);
-      g.ring(x, y - 20, 30 + Math.sin(this.time * 5) * 3, "#ffd94a", 2, 0.35);
-      const flame = 10 + Math.sin(this.time * 31) * 4 + Math.abs(this.shipVX) * 0.008;
-      g.poly([[x - 6, y + 14], [x + 6, y + 14], [x, y + 14 + flame]], "#ff9a3c", 0.9, 12);
-    }
-    // floaters
-    for (const f of this.floats) {
-      g.text(f.s, f.x, f.y, 21, f.c, "center", 1 - f.life / 0.9, true, false);
-    }
-    // HUD
-    g.text("SCORE " + this.score, 22, 38, 24, "#eaffff", "left", 0.95, true, true);
-    if (this.phase === "play") {
-      const m = this.mult();
-      g.text(this.streak >= 2 ? "COMBO x" + m + "  ·  " + this.streak + " streak" : "catch stars, dodge meteors", W / 2, 38, 20, m >= 4 ? "#ffd94a" : "#9fd8e8", "center", 0.9, true, false);
-      // time bar
-      g.rect(22, H - 22, W - 44, 6, "#12303c", 0.9, 0);
-      g.rect(22, H - 22, (W - 44) * (this.roundLeft / ROUND_SECONDS), 6, this.roundLeft < 10 ? "#ff5347" : "#27f2ff", 0.95, 6);
-      g.text(Math.ceil(this.roundLeft) + "s", W - 22, 38, 24, "#eaffff", "right", 0.95, true, true);
-      // shields
-      for (let i = 0; i < 3; i++) {
-        const hx = W - 40 - i * 30, hy = 62;
-        g.poly([[hx, hy - 9], [hx + 8, hy + 7], [hx, hy + 3], [hx - 8, hy + 7]], i < this.shields ? "#3affa0" : "#274b3a", 0.95, i < this.shields ? 8 : 0);
-      }
-    }
-    if (this.flash > 0) g.rect(0, 0, W, H, "#ff2a1a", this.flash * 0.35, 0);
-    // title / game over overlays
-    if (this.phase === "title") {
-      g.rect(0, 0, W, H, "#02040a", 0.45, 0);
-      g.text("NEON STARFALL", W / 2, 208, 64, "#27f2ff", "center", 1, true, false);
-      g.text("one prompt in — one game out", W / 2, 252, 24, "#ffd94a", "center", 0.95, false, false);
-      g.text("catch the falling stars · dodge the meteors · 60 seconds", W / 2, 316, 20, "#cfeeff", "center", 0.9, false, false);
-      g.text("◀ ▶  or  A / D  or drag — click or press SPACE to play", W / 2, 356, 19, "#8fb8c8", "center", 0.85, false, true);
-    } else if (this.phase === "over") {
-      g.rect(0, 0, W, H, "#02040a", 0.55, 0);
-      g.text(this.roundLeft > 0 ? "HULL BREACHED" : "TIME UP", W / 2, 200, 52, "#ff5347", "center", 1, true, false);
-      g.text("score  " + this.score, W / 2, 262, 34, "#eaffff", "center", 1, true, true);
-      g.text("best  " + this.best, W / 2, 300, 22, "#ffd94a", "center", 0.95, true, true);
-      g.text("press R to fly again", W / 2, 352, 19, "#8fb8c8", "center", 0.85, false, true);
+    if (this.hull <= 0 || this.timeLeft <= 0) {
+      this.phase = "over";
     }
   }
 }
 
-// ---------------------------------------------------------------- capture
+// ---------------------------------------------------------------------------
+// Browser rendering.
+// ---------------------------------------------------------------------------
 
-function runCapture(outPath: string, writeFile: (p: string, data: string) => void): void {
-  const game = new Game(20261201);
-  game.demo = true;
-  const frames: Op[][] = [];
-  const fps = 30;
-  const warmSeconds = 16;   // let the round ramp up before the camera rolls
-  const rollSeconds = 16;   // the gameplay slice the video uses
-  const total = (warmSeconds + rollSeconds) * fps;
-  game.start();
-  const painter = new RecordPainter();
-  for (let i = 0; i < total; i++) {
-    game.update(1 / fps);
-    if (game.phase !== "play") game.start(); // keep the slice in-round
-    if (i >= warmSeconds * fps) {
-      painter.ops = [];
-      game.render(painter);
-      frames.push(painter.ops);
-    }
+function startBrowser(): void {
+  const doc = (globalThis as { document: Document }).document;
+  const win = globalThis as unknown as Window;
+  let canvas = doc.getElementById("game") as HTMLCanvasElement | null;
+  if (!canvas) {
+    canvas = doc.createElement("canvas");
+    canvas.id = "game";
+    doc.body.appendChild(canvas);
   }
-  writeFile(outPath, JSON.stringify({ w: W, h: H, fps, frames }));
-}
-
-// ---------------------------------------------------------------- browser
-
-function runBrowser(): void {
-  const canvas = document.getElementById("game") as unknown as {
-    getContext(kind: string): CanvasRenderingContext2D; width: number; height: number;
-    getBoundingClientRect(): { left: number; width: number };
-  };
   const ctx = canvas.getContext("2d");
-  class CanvasPainter implements Painter {
-    bg(time: number): void {
-      const grad = ctx.createLinearGradient(0, 0, 0, H);
-      grad.addColorStop(0, "#040918");
-      grad.addColorStop(0.6, "#02040a");
-      grad.addColorStop(1, "#01020a");
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, W, H);
-      const rng = mulberry32(777);
-      for (let i = 0; i < 110; i++) {
-        const x = rng() * W, y = rng() * H, r = rng() * 1.6 + 0.4;
-        const tw = 0.35 + 0.65 * Math.abs(Math.sin(time * (0.4 + rng()) + i));
-        ctx.globalAlpha = tw * 0.8;
-        ctx.fillStyle = "#cfeeff";
-        ctx.fillRect(x, y, r, r);
+  if (!ctx) return;
+
+  const params = new URLSearchParams(win.location.search);
+  const game = new Starfall(win.innerWidth, win.innerHeight, 20261201);
+  game.forceAutopilot = params.has("demo");
+
+  const starfield: { x: number; y: number; r: number; tw: number }[] = [];
+  const frng = mulberry32(777);
+  for (let i = 0; i < 140; i++) {
+    starfield.push({
+      x: frng() * win.innerWidth,
+      y: frng() * win.innerHeight,
+      r: frng() * 1.6 + 0.4,
+      tw: frng() * Math.PI * 2,
+    });
+  }
+
+  function resize(): void {
+    if (!canvas) return;
+    canvas.width = win.innerWidth;
+    canvas.height = win.innerHeight;
+    game.width = win.innerWidth;
+    game.height = win.innerHeight;
+  }
+  win.addEventListener("resize", resize);
+  resize();
+
+  const keys = new Set<string>();
+  win.addEventListener("keydown", (ev: KeyboardEvent) => {
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      keys.add(ev.key);
+      game.noteInput();
+      ev.preventDefault();
+    }
+    if ((ev.key === " " || ev.key === "Enter") && game.phase !== "playing") {
+      game.startRound(performance.now());
+    }
+  });
+  win.addEventListener("keyup", (ev: KeyboardEvent) => {
+    keys.delete(ev.key);
+  });
+
+  function pointerMove(x: number): void {
+    game.pointerX = x;
+    game.noteInput();
+  }
+  canvas.addEventListener("pointermove", (ev: PointerEvent) => pointerMove(ev.clientX));
+  canvas.addEventListener("pointerdown", (ev: PointerEvent) => {
+    if (game.phase !== "playing") {
+      game.startRound(performance.now());
+    } else {
+      pointerMove(ev.clientX);
+    }
+  });
+  canvas.addEventListener("pointerup", () => {
+    game.pointerX = null;
+  });
+  canvas.addEventListener("pointerleave", () => {
+    game.pointerX = null;
+  });
+
+  function drawShip(c: CanvasRenderingContext2D, t: number): void {
+    const x = game.shipX;
+    const y = game.shipY;
+    const r = game.shipRadius;
+    c.save();
+    c.translate(x, y);
+    // Engine glow.
+    const flicker = 0.75 + Math.sin(t * 31) * 0.25;
+    c.beginPath();
+    c.moveTo(-r * 0.34, r * 0.72);
+    c.lineTo(0, r * (1.15 + flicker * 0.35));
+    c.lineTo(r * 0.34, r * 0.72);
+    c.closePath();
+    c.fillStyle = "rgba(255,150,60,0.85)";
+    c.shadowColor = "#ff8c3a";
+    c.shadowBlur = 16;
+    c.fill();
+    // Hull.
+    c.beginPath();
+    c.moveTo(0, -r * 1.05);
+    c.lineTo(r * 0.95, r * 0.75);
+    c.lineTo(r * 0.38, r * 0.5);
+    c.lineTo(-r * 0.38, r * 0.5);
+    c.lineTo(-r * 0.95, r * 0.75);
+    c.closePath();
+    c.fillStyle = "#0b2b3d";
+    c.strokeStyle = "#37e0ff";
+    c.lineWidth = 2.4;
+    c.shadowColor = "#37e0ff";
+    c.shadowBlur = 18;
+    c.fill();
+    c.stroke();
+    // Cockpit.
+    c.beginPath();
+    c.arc(0, -r * 0.18, r * 0.26, 0, Math.PI * 2);
+    c.fillStyle = "#bffcff";
+    c.shadowBlur = 10;
+    c.fill();
+    c.restore();
+  }
+
+  function drawStar(c: CanvasRenderingContext2D, b: FallingBody): void {
+    c.save();
+    c.translate(b.x, b.y);
+    c.rotate(Math.sin(b.spin) * 0.35);
+    const r = b.radius;
+    c.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const rad = i % 2 === 0 ? r : r * 0.48;
+      const a = (i / 10) * Math.PI * 2 - Math.PI / 2;
+      const px = Math.cos(a) * rad;
+      const py = Math.sin(a) * rad;
+      if (i === 0) c.moveTo(px, py);
+      else c.lineTo(px, py);
+    }
+    c.closePath();
+    c.fillStyle = "#ffe45e";
+    c.strokeStyle = "#fff3b0";
+    c.lineWidth = 1.4;
+    c.shadowColor = "#ffd93a";
+    c.shadowBlur = 16;
+    c.fill();
+    c.stroke();
+    c.restore();
+  }
+
+  function drawMeteor(c: CanvasRenderingContext2D, b: FallingBody): void {
+    c.save();
+    c.translate(b.x, b.y);
+    // Trail.
+    const grad = c.createLinearGradient(0, -b.radius * 3.2, 0, 0);
+    grad.addColorStop(0, "rgba(255,60,40,0)");
+    grad.addColorStop(1, "rgba(255,60,40,0.5)");
+    c.fillStyle = grad;
+    c.fillRect(-b.radius * 0.5, -b.radius * 3.2, b.radius, b.radius * 3.2);
+    c.beginPath();
+    c.arc(0, 0, b.radius, 0, Math.PI * 2);
+    c.fillStyle = "#3d0f0a";
+    c.strokeStyle = "#ff5040";
+    c.lineWidth = 2.2;
+    c.shadowColor = "#ff3b2d";
+    c.shadowBlur = 18;
+    c.fill();
+    c.stroke();
+    c.beginPath();
+    c.arc(b.radius * 0.3, -b.radius * 0.2, b.radius * 0.32, 0, Math.PI * 2);
+    c.fillStyle = "rgba(255,110,80,0.75)";
+    c.fill();
+    c.restore();
+  }
+
+  function text(c: CanvasRenderingContext2D, value: string, x: number, y: number,
+    size: number, color: string, align: CanvasTextAlign = "left"): void {
+    c.font = `700 ${size}px "Segoe UI", system-ui, sans-serif`;
+    c.textAlign = align;
+    c.fillStyle = color;
+    c.shadowColor = color;
+    c.shadowBlur = 12;
+    c.fillText(value, x, y);
+    c.shadowBlur = 0;
+    c.textAlign = "left";
+  }
+
+  function draw(t: number): void {
+    if (!ctx || !canvas) return;
+    const c = ctx;
+    const w = canvas.width;
+    const h = canvas.height;
+    c.fillStyle = "#04060f";
+    c.fillRect(0, 0, w, h);
+    // Backdrop stars.
+    for (const s of starfield) {
+      const a = 0.35 + 0.3 * Math.sin(t * 1.7 + s.tw);
+      c.globalAlpha = a;
+      c.fillStyle = "#cfe8ff";
+      c.beginPath();
+      c.arc(s.x % w, s.y % h, s.r, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.globalAlpha = 1;
+
+    c.save();
+    if (game.shake > 0) {
+      const m = game.shake * 7;
+      c.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m);
+    }
+    for (const b of game.bodies) {
+      if (b.kind === "star") drawStar(c, b);
+      else drawMeteor(c, b);
+    }
+    for (const s of game.sparks) {
+      c.globalAlpha = Math.max(0, Math.min(1, s.life * 2.4));
+      c.fillStyle = `hsl(${s.hue} 100% 65%)`;
+      c.beginPath();
+      c.arc(s.x, s.y, 2.4, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.globalAlpha = 1;
+    if (game.phase !== "title") drawShip(c, t);
+    c.restore();
+
+    // HUD.
+    if (game.phase === "playing" || game.phase === "over") {
+      text(c, `SCORE ${game.score}`, 22, 40, 24, "#7df9ff");
+      text(c, `COMBO x${game.multiplier}  streak ${game.streak}`, 22, 72, 17, "#ffe45e");
+      const secs = Math.ceil(game.timeLeft);
+      text(c, `${secs}s`, w - 22, 40, 24, secs <= 10 ? "#ff6b5e" : "#7df9ff", "right");
+      text(c, "HULL " + "♥".repeat(Math.max(0, game.hull)), w - 22, 72, 17, "#ff8fa3", "right");
+      if (game.autopilotActive && game.phase === "playing") {
+        text(c, "AUTOPILOT", w / 2, 40, 15, "#9d8cff", "center");
       }
-      ctx.globalAlpha = 1;
-    }
-    rect(x: number, y: number, w: number, h: number, c: string, a: number, glow: number): void {
-      ctx.globalAlpha = a; ctx.fillStyle = c; ctx.shadowColor = c; ctx.shadowBlur = glow;
-      ctx.fillRect(x, y, w, h);
-      ctx.shadowBlur = 0; ctx.globalAlpha = 1;
-    }
-    circle(x: number, y: number, r: number, c: string, a: number, glow: number): void {
-      ctx.globalAlpha = a; ctx.fillStyle = c; ctx.shadowColor = c; ctx.shadowBlur = glow;
-      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-      ctx.shadowBlur = 0; ctx.globalAlpha = 1;
-    }
-    poly(pts: number[][], c: string, a: number, glow: number): void {
-      ctx.globalAlpha = a; ctx.fillStyle = c; ctx.shadowColor = c; ctx.shadowBlur = glow;
-      ctx.beginPath();
-      pts.forEach((p, i) => { if (i === 0) ctx.moveTo(p[0], p[1]); else ctx.lineTo(p[0], p[1]); });
-      ctx.closePath(); ctx.fill();
-      ctx.shadowBlur = 0; ctx.globalAlpha = 1;
-    }
-    line(x1: number, y1: number, x2: number, y2: number, c: string, w: number, a: number): void {
-      ctx.globalAlpha = a; ctx.strokeStyle = c; ctx.lineWidth = w;
-      ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-      ctx.globalAlpha = 1;
-    }
-    spark(x: number, y: number, r: number, rot: number, c: string, a: number, glow: number): void {
-      const pts: number[][] = [];
-      for (let i = 0; i < 8; i++) {
-        const ang = rot + (i * Math.PI) / 4;
-        const rad = i % 2 === 0 ? r : r * 0.32;
-        pts.push([x + Math.cos(ang) * rad, y + Math.sin(ang) * rad]);
+      if (game.messageTtl > 0 && game.message) {
+        text(c, game.message, w / 2, h * 0.3, 26, "#ffffff", "center");
       }
-      this.poly(pts, c, a, glow);
     }
-    ring(x: number, y: number, r: number, c: string, w: number, a: number): void {
-      ctx.globalAlpha = a; ctx.strokeStyle = c; ctx.lineWidth = w;
-      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
-      ctx.globalAlpha = 1;
+
+    if (game.phase === "title") {
+      text(c, "NEON STARFALL", w / 2, h * 0.34, 54, "#37e0ff", "center");
+      text(c, "Catch the falling stars. Dodge the red meteors.", w / 2, h * 0.34 + 46, 20, "#cfe8ff", "center");
+      text(c, "Chain catches to raise your combo. 60 seconds on the clock.", w / 2, h * 0.34 + 76, 20, "#cfe8ff", "center");
+      text(c, "Steer with ← → or your pointer — or don't, and the autopilot flies.", w / 2, h * 0.34 + 106, 17, "#9d8cff", "center");
+      text(c, "Press SPACE or tap to launch", w / 2, h * 0.34 + 152, 22, "#ffe45e", "center");
     }
-    text(s: string, x: number, y: number, size: number, c: string, align: string, a: number, bold: boolean, mono: boolean): void {
-      ctx.globalAlpha = a; ctx.fillStyle = c;
-      ctx.font = (bold ? "700 " : "400 ") + size + "px " + (mono ? "ui-monospace, monospace" : "system-ui, sans-serif");
-      ctx.textAlign = align as CanvasTextAlign;
-      ctx.fillText(s, x, y);
-      ctx.globalAlpha = 1;
+
+    if (game.phase === "over") {
+      text(c, "GAME OVER", w / 2, h * 0.36, 48, "#ff6b5e", "center");
+      text(c, `Final score ${game.score}`, w / 2, h * 0.36 + 52, 26, "#7df9ff", "center");
+      text(c, `Best streak ${game.bestStreak}`, w / 2, h * 0.36 + 88, 20, "#ffe45e", "center");
+      text(c, "Press SPACE or tap to fly again", w / 2, h * 0.36 + 134, 20, "#cfe8ff", "center");
     }
   }
-  const game = new Game(20261201);
-  game.demo = new URLSearchParams(location.search).has("demo");
-  try { game.best = Number(localStorage.getItem("neon-starfall-best") || 0) || 0; } catch { game.best = 0; }
-  const painter = new CanvasPainter();
+
   let last = performance.now();
-  function frame(now: number): void {
-    const dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-    game.update(dt);
-    game.render(painter);
-    if (game.phase === "over") { try { localStorage.setItem("neon-starfall-best", String(game.best)); } catch { /* private mode */ } }
-    requestAnimationFrame(frame);
+  function frame(nowMs: number): void {
+    const t = nowMs / 1000;
+    let dt = (nowMs - last) / 1000;
+    last = nowMs;
+    if (dt > 0.05) dt = 0.05;
+    game.steer = (keys.has("ArrowRight") ? 1 : 0) - (keys.has("ArrowLeft") ? 1 : 0);
+    if (game.steer !== 0) game.noteInput();
+    game.update(dt, nowMs);
+    draw(t);
+    win.requestAnimationFrame(frame);
   }
-  requestAnimationFrame(frame);
-  addEventListener("keydown", (e) => {
-    game.keys[e.key] = true;
-    if (e.key === " " && game.phase !== "play") { game.start(); e.preventDefault(); }
-    if ((e.key === "r" || e.key === "R") && game.phase === "over") game.start();
-    if (e.key.startsWith("Arrow")) e.preventDefault();
-  });
-  addEventListener("keyup", (e) => { game.keys[e.key] = false; });
-  canvas.addEventListener("pointerdown", (e: PointerEvent) => {
-    if (game.phase !== "play") game.start();
-    const r = canvas.getBoundingClientRect();
-    game.pointerX = ((e.clientX - r.left) / r.width) * W;
-  });
-  canvas.addEventListener("pointermove", (e: PointerEvent) => {
-    const r = canvas.getBoundingClientRect();
-    game.pointerX = ((e.clientX - r.left) / r.width) * W;
-  });
-  canvas.addEventListener("pointerup", () => { game.pointerX = -1; });
-  canvas.addEventListener("pointerleave", () => { game.pointerX = -1; });
+  win.requestAnimationFrame(frame);
 }
 
-// ---------------------------------------------------------------- entry
+// ---------------------------------------------------------------------------
+// Entry point: harness under Node, game in the browser.
+// ---------------------------------------------------------------------------
 
-const isBrowser = typeof document !== "undefined";
-if (isBrowser) {
-  runBrowser();
-} else if (process.env.MAKEFUN_CAPTURE === "1") {
-  const cfs = await import("node:fs");
-  runCapture(process.env.MAKEFUN_CAPTURE_OUT ?? "capture.json", cfs.writeFileSync);
-} else {
-  // program/v1 harness: hand the grader the file that names the post.
-  const fs = await import("node:fs");
-  const path = await import("node:path");
-  const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  fs.mkdirSync(outDir, { recursive: true });
-  fs.copyFileSync(new URL("./POST.json", import.meta.url), path.join(outDir, "POST.json"));
+if (!runHarness()) {
+  const g = globalThis as { document?: Document };
+  if (typeof g.document !== "undefined") {
+    startBrowser();
+  }
 }
-
-export {};
